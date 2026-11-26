@@ -1,16 +1,10 @@
 using System;
-using System.Collections.Generic;
 using System.Linq;
-using System.Net.Mime;
-using System.Threading;
-using Jellyfin.Database.Implementations;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
-using MediaBrowser.Model.Entities;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.ContinueWatchingRemover;
@@ -27,21 +21,21 @@ public class ContinueWatchingRemoverController : ControllerBase
 
     private readonly IUserManager _userManager;
     private readonly ILibraryManager _libraryManager;
-    private readonly IUserDataManager _userDataManager;
-    private readonly IDbContextFactory<JellyfinDbContext> _dbContextFactory;
+    private readonly ProgressResetter _resetter;
+    private readonly ForgottenItemsStore _store;
     private readonly ILogger<ContinueWatchingRemoverController> _logger;
 
     public ContinueWatchingRemoverController(
         IUserManager userManager,
         ILibraryManager libraryManager,
-        IUserDataManager userDataManager,
-        IDbContextFactory<JellyfinDbContext> dbContextFactory,
+        ProgressResetter resetter,
+        ForgottenItemsStore store,
         ILogger<ContinueWatchingRemoverController> logger)
     {
         _userManager = userManager;
         _libraryManager = libraryManager;
-        _userDataManager = userDataManager;
-        _dbContextFactory = dbContextFactory;
+        _resetter = resetter;
+        _store = store;
         _logger = logger;
     }
 
@@ -66,6 +60,7 @@ public class ContinueWatchingRemoverController : ControllerBase
     /// <summary>
     /// Sets the playback position of an item (and all of its versions) to zero for the calling user,
     /// which takes it off Continue Watching. Played, play count, favorite and last played date are kept.
+    /// Until the user plays the item again, positions written back by stale clients are reset as well.
     /// </summary>
     [HttpPost("Items/{itemId}/Forget")]
     [Authorize]
@@ -91,55 +86,9 @@ public class ContinueWatchingRemoverController : ControllerBase
             return NotFound("Item not found.");
         }
 
-        // Jellyfin keeps a resume position per version and shows the most recent one,
-        // so every version has to be reset.
-        var targets = new List<BaseItem> { item };
-        if (item is Video video)
-        {
-            targets.AddRange(video.GetAllVersions().Where(v => !v.Id.Equals(item.Id)));
-        }
-
-        var userData = _userDataManager.GetUserDataBatch(targets, user);
-        var reset = 0;
-        foreach (var target in targets)
-        {
-            if (!userData.TryGetValue(target.Id, out var data) || data.PlaybackPositionTicks == 0)
-            {
-                continue;
-            }
-
-            data.PlaybackPositionTicks = 0;
-            _userDataManager.SaveUserData(user, target, data, UserDataSaveReason.UpdateUserData, CancellationToken.None);
-            reset++;
-        }
-
-        // The resume query matches user data rows under any key, but the calls above only update the row
-        // under the item's current key. Rows left under keys from older metadata (e.g. an old provider id)
-        // can still hold a position and keep the item on Continue Watching, so zero those too.
-        var staleReset = 0;
-        var targetIds = targets.Select(t => t.Id).ToList();
-        using (var db = _dbContextFactory.CreateDbContext())
-        {
-            var rows = db.UserData
-                .Where(d => d.UserId.Equals(user.Id) && targetIds.Contains(d.ItemId) && d.PlaybackPositionTicks != 0)
-                .ToList();
-            foreach (var row in rows)
-            {
-                row.PlaybackPositionTicks = 0;
-            }
-
-            staleReset = rows.Count;
-            if (staleReset > 0)
-            {
-                db.SaveChanges();
-
-                // Refresh the user data cached on the item objects, as UserDataManager does after a save.
-                foreach (var target in targets)
-                {
-                    target.UserData = db.UserData.Where(d => d.ItemId.Equals(target.Id)).AsNoTracking().ToArray();
-                }
-            }
-        }
+        var targets = ProgressResetter.GetTargets(item);
+        _store.Add(user.Id, targets.Select(t => t.Id));
+        var (reset, staleReset) = _resetter.Reset(user, targets);
 
         _logger.LogInformation(
             "[ContinueWatchingRemover] {User} removed \"{Item}\" ({ItemId}) from Continue Watching, reset {Count} version(s), {Stale} leftover row(s)",

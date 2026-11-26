@@ -6,12 +6,15 @@ using Microsoft.Extensions.DependencyInjection;
 namespace Jellyfin.Plugin.ContinueWatchingRemover;
 
 /// <summary>
-/// Registers the startup filter that injects the client script into jellyfin-web's index.html.
+/// Registers the index.html injection, the reset service and the guard against stale playback reports.
 /// </summary>
 public class PluginServiceRegistrator : IPluginServiceRegistrator
 {
     public void RegisterServices(IServiceCollection serviceCollection, IServerApplicationHost applicationHost)
     {
         serviceCollection.AddTransient<IStartupFilter, IndexInjectionStartupFilter>();
+        serviceCollection.AddSingleton<ProgressResetter>();
+        serviceCollection.AddSingleton<ForgottenItemsStore>();
+        serviceCollection.AddHostedService<ForgottenItemsGuard>();
     }
 }
